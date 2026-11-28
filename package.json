@@ -5,6 +5,7 @@
   "scripts": {
      "clean": "rm -rf dist",
     "build:data": "node scripts/build-data.mjs",
+    "update:amiibo": "node scripts/update-amiibo.mjs",
     "build": "npm run clean && npm run build:data"
   },
   "engines": {
