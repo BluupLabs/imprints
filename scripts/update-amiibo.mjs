@@ -4,7 +4,8 @@
 // (https://amiiboapi.org):
 //   - resources/base/amiibo/tagBase.json    <- GET /api/amiibo/
 //   - resources/base/amiibo/usageBase.json  <- GET /api/amiibo/?showusage
-//   - resources/images/icon_<head>-<tail>.png (missing images only)
+//   - resources/images/icon_<head>-<tail>.png        (missing PNGs only)
+//   - resources/images/webp/icon_<head>-<tail>.webp  (missing WebPs only)
 //
 // Existing entries keep their position, new amiibo are appended, and amiibo
 // that no longer exist upstream are removed. Every change is logged.
@@ -29,14 +30,11 @@ const AMIIBO_DIR = path.join(ROOT, "resources", "base", "amiibo");
 const TAG_BASE_PATH = path.join(AMIIBO_DIR, "tagBase.json");
 const USAGE_BASE_PATH = path.join(AMIIBO_DIR, "usageBase.json");
 const IMAGES_DIR = path.join(ROOT, "resources", "images");
+const WEBP_DIR = path.join(IMAGES_DIR, "webp");
 
 const args = new Set(process.argv.slice(2));
 const DRY_RUN = args.has("--dry-run");
 const FORCE = args.has("--force");
-
-// Upstream fields we don't mirror. Images are served from resources/images,
-// so upstream's webp URL would point apps at a different host.
-const DROPPED_FIELDS = ["imgwebp"];
 
 // Refuse to write if upstream suddenly has far fewer amiibo than we do;
 // that is far more likely a broken API response than mass deletions.
@@ -91,9 +89,9 @@ async function fetchUpstream(url) {
     }
     if (typeof e.name !== "string" || !e.name) throw new Error(`Missing name in ${where}`);
     if (typeof e.image !== "string" || !e.image) throw new Error(`Missing image in ${where}`);
+    if (e.imgwebp != null && typeof e.imgwebp !== "string") throw new Error(`Invalid imgwebp in ${where}`);
     if (seen.has(idOf(e))) throw new Error(`Duplicate upstream amiibo ${idOf(e)} in ${url}`);
     seen.add(idOf(e));
-    for (const f of DROPPED_FIELDS) delete e[f];
   }
   return list;
 }
@@ -137,9 +135,28 @@ function merge(existing, upstream) {
   return { merged, added, removed, updated };
 }
 
-// Must agree with normalizeImagePath() in build-data.mjs, which serves
-// images/<basename of entry.image>.
-const imageFileName = (entry) => path.posix.basename(new URL(entry.image).pathname);
+// Where each image is stored locally. Must agree with build-data.mjs, which
+// serves entry.image as images/<basename> and entry.imgwebp as
+// images/webp/<basename>.
+function imageJobs(entries) {
+  const jobs = new Map();
+  for (const e of entries) {
+    for (const [url, dir] of [[e.image, IMAGES_DIR], [e.imgwebp, WEBP_DIR]]) {
+      if (!url) continue;
+      jobs.set(path.join(dir, path.posix.basename(new URL(url).pathname)), url);
+    }
+  }
+  return [...jobs].map(([dest, url]) => ({ dest, url }));
+}
+
+async function exists(p) {
+  try {
+    await fs.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function writeFileAtomic(filePath, data) {
   const tmp = `${filePath}.tmp`;
@@ -148,14 +165,13 @@ async function writeFileAtomic(filePath, data) {
 }
 
 async function syncImages(entries) {
-  const present = new Set(await fs.readdir(IMAGES_DIR));
-  const missing = [...new Map(
-    entries
-      .filter((e) => !present.has(imageFileName(e)))
-      .map((e) => [imageFileName(e), e])
-  ).values()];
+  const missing = [];
+  for (const job of imageJobs(entries)) {
+    if (!(await exists(job.dest))) missing.push(job);
+  }
 
   if (DRY_RUN) return { missing, downloaded: [], failed: [], mislabeled: [] };
+  await fs.mkdir(WEBP_DIR, { recursive: true });
 
   const downloaded = [];
   const failed = [];
@@ -163,18 +179,18 @@ async function syncImages(entries) {
   let next = 0;
   const worker = async () => {
     while (next < missing.length) {
-      const entry = missing[next++];
-      const file = imageFileName(entry);
+      const { dest, url } = missing[next++];
+      const file = path.relative(IMAGES_DIR, dest);
       try {
-        const buf = Buffer.from(await (await fetchWithRetry(entry.image)).arrayBuffer());
+        const buf = Buffer.from(await (await fetchWithRetry(url)).arrayBuffer());
         const format = sniffImageFormat(buf);
         if (!format) throw new Error("response is not an image");
-        const ext = path.extname(file).slice(1).toLowerCase().replace("jpg", "jpeg");
+        const ext = path.extname(dest).slice(1).toLowerCase().replace("jpg", "jpeg");
         if (format !== ext) mislabeled.push({ file, format });
-        await writeFileAtomic(path.join(IMAGES_DIR, file), buf);
-        downloaded.push(file);
+        await writeFileAtomic(dest, buf);
+        downloaded.push(dest);
       } catch (err) {
-        failed.push({ file, url: entry.image, error: err.message });
+        failed.push({ file, url, error: err.message });
       }
     }
   };
@@ -182,23 +198,30 @@ async function syncImages(entries) {
   return { missing, downloaded, failed, mislabeled };
 }
 
+const IMAGE_FIELDS = new Set(["image", "imgwebp"]);
+
 function describe(label, result, { details }) {
   const { added, removed, updated } = result;
-  const imageOnly = updated.filter((u) => u.fields.length === 1 && u.fields[0] === "image");
+  const imageOnly = updated.filter((u) => u.fields.every((f) => IMAGE_FIELDS.has(f)));
   const lines = [
     `${label}: +${added.length} added, -${removed.length} removed, ${updated.length} updated` +
-      (imageOnly.length ? ` (${imageOnly.length} image URL only)` : ""),
+      (imageOnly.length ? ` (${imageOnly.length} image URLs only)` : ""),
   ];
   if (!details) return lines;
   for (const e of added) lines.push(`  + ${idOf(e)}  ${e.name} [${e.amiiboSeries}, ${e.type}]`);
   for (const e of removed) lines.push(`  - ${idOf(e)}  ${e.name} [${e.amiiboSeries}, ${e.type}]`);
   for (const { old, next, fields } of updated) {
     for (const f of fields) {
-      if (f === "image") continue;
+      if (IMAGE_FIELDS.has(f)) continue;
       lines.push(`  ~ ${idOf(next)}  ${f}: ${JSON.stringify(old[f])} -> ${JSON.stringify(next[f])}`);
     }
   }
   return lines;
+}
+
+function countByType(paths) {
+  const webp = paths.filter((p) => path.dirname(p) === WEBP_DIR).length;
+  return `${paths.length - webp} PNG + ${webp} WebP`;
 }
 
 function checkSafety(existing, upstream, label) {
@@ -245,8 +268,8 @@ async function main() {
     ...describe("tagBase.json", tags, { details: true }),
     ...describe("usageBase.json", usage, { details: false }),
     DRY_RUN
-      ? `Images: ${images.missing.length} missing (would download)`
-      : `Images: ${images.downloaded.length} downloaded, ${images.failed.length} failed`,
+      ? `Images: ${countByType(images.missing.map((j) => j.dest))} missing (would download)`
+      : `Images: ${countByType(images.downloaded)} downloaded, ${images.failed.length} failed`,
     ...images.mislabeled.map(
       ({ file, format }) =>
         `  ! ${file} is actually ${format.toUpperCase()} data (saved as-is; consider converting it)`

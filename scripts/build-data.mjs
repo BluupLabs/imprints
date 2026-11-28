@@ -57,16 +57,16 @@ function isoTimestampWithMillis() {
 }
 
 /**
- * Normalize `entry.image` into a dist-relative path under `images/…`
+ * Normalize an image reference into a hosted URL under `images/…`
  * - If it already starts with `images/`, preserve subfolders (posix)
- * - Otherwise fall back to `images/<basename>` (backwards compatible with Amiibo)
+ * - Otherwise fall back to `<fallbackDir>/<basename>`
  */
-function normalizeImagePath(entry) {
-  const image = typeof entry.image === "string" ? entry.image : "";
-  if (!image) return "";
+function normalizeAssetUrl(value, fallbackDir) {
+  const ref = typeof value === "string" ? value : "";
+  if (!ref) return "";
 
   // Normalize to posix-style slashes (important for URLs/windows paths)
-  const posixish = image.replaceAll("\\", "/");
+  const posixish = ref.replaceAll("\\", "/");
 
   if (posixish.startsWith("images/")) {
     // Preserve subfolders, e.g. images/skylanders/tree_rex.png
@@ -75,8 +75,14 @@ function normalizeImagePath(entry) {
 
   // Fall back to basename (old behaviour)
   const basename = path.posix.basename(posixish);
-  return basename ? `https://bluuplabs.github.io/imprints/images/${basename}` : "";
+  return basename ? `https://bluuplabs.github.io/imprints/${fallbackDir}/${basename}` : "";
 }
+
+// PNG: images/<basename> (backwards compatible with Amiibo)
+const normalizeImagePath = (entry) => normalizeAssetUrl(entry.image, "images");
+
+// WebP (amiibo only): images/webp/<basename>
+const normalizeWebpPath = (entry) => normalizeAssetUrl(entry.imgwebp, "images/webp");
 
 function toLiteAmiibo(entry) {
   return {
@@ -85,6 +91,7 @@ function toLiteAmiibo(entry) {
     gameSeries: entry.gameSeries ?? "",
     head: entry.head ?? "",
     image: normalizeImagePath(entry),
+    imgwebp: normalizeWebpPath(entry),
     name: entry.name ?? "",
     tail: entry.tail ?? "",
     type: entry.type ?? "amiibo",
@@ -301,6 +308,7 @@ async function main() {
     ...e,
     type: e.type ?? "amiibo",
     image: normalizeImagePath(e),
+    imgwebp: normalizeWebpPath(e),
   }));
 
   const normalizedSkylanders = skylanderEntries.map((e) => ({
